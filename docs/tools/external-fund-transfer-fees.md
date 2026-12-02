@@ -46,13 +46,15 @@ baseline, or enter the active cumulative percentage after an annual adjustment.
 Funds held for participating organizations are a liability, not GSS revenue. Only
 the total administration fee is recorded as GSS income.
 
-1. **When funds arrive:**
-   - **Debit** `1100 - Scotiabank Chequing – Operating (4214)` for the transfer value
+1. **When funds arrive in Vancity:**
+   - **Debit** `1170 - Vancity Chequing (2663)` for the transfer value
    - **Credit** `2230 - Student Group Fees Payable` for the transfer value *(tag the organization so balances reconcile cleanly)*
 2. **When paying out the batch:**
    - **Debit** `2230 - Student Group Fees Payable` for the batch transfer value
    - **Credit** `4800 - External Organization Fees – Administration Recovery` for the total administration fee
-   - **Credit** `1100 - Scotiabank Chequing – Operating (4214)` *(or `1130 - Plooto Clearing Account` if paid via Plooto)* for the net transfer value
+   - **Credit** the account for the payment method used, for the net transfer value:
+     - Paid through Vancity: `1170 - Vancity Chequing (2663)`
+     - Paid through Plooto: `1130 - Plooto Clearing Account`
 
 If an organization draws down its balance across multiple batches in the same
 fiscal year, only check the $40 annual fee on the first batch.
