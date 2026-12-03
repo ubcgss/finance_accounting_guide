@@ -279,7 +279,7 @@ lines:
     budget_category: Programs, Grants & Student Support
     formerly: ""
     finance_only: true
-    usage: Header for 6310-6340. Post to one of those, not here.
+    usage: Header for 6310-6330. Post to one of those, not here.
     keywords: []
     examples: []
   - code: "6310"
@@ -339,7 +339,7 @@ lines:
     budget_category: Programs, Grants & Student Support
     formerly: ""
     finance_only: false
-    usage: Costs of the meal subsidy program.
+    usage: Costs of the meal subsidy program, funded by the Food Security Initiatives grant. Use Department 13 – VP External and the Meal Subsidy Program project. Rolls up into 7410.
     keywords: [meal subsidy, meals, meal program, food voucher, restaurant, subsidy]
     examples:
       - text: Meal subsidy restaurant order
