@@ -17,4 +17,4 @@ server. Shortcuts to both pages also appear in the
 | Tool | What it's for | Primary users |
 |------|---------------|---------------|
 | [Budget Check]({% link docs/tools/budget-check.md %}) | Lists likely errors in the master budget: unsourced parameters, rolled-forward lines, hard-coded numbers, totals that don't add up, and missing required costs | Accountant, GM, FO |
-| [External Fund Transfer Fees]({% link docs/tools/external-fund-transfer-fees.md %}) | Calculates policy administration fees and net transfer value for one participating-organization batch, saves a local PDF record, and documents the Zoho Books `2230` / `4800` entries | GM, Accountant, FO |
+| [External Fund Transfer Fees]({% link docs/tools/external-fund-transfer-fees.md %}) | Procedure and calculator for passing UBC-collected student group fees to participating organizations: administration fee, net transfer, PDF record, and Zoho `2230` / `4800` entries | GM, Accountant, FO |
