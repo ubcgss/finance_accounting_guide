@@ -34,7 +34,7 @@ Upon receipt of student group fees from UBC:
    - Notify the student group of the transfer, attaching the PDF fee
      calculation.
 4. **Journal entries** — *Accountant*
-   - Record the entries in `2230 - Student Group Fees Payable` and
+   - Record the remittance and administration fee entries in `2230 - Student Group Fees Payable` and
      `4800 - External Organization Fees – Administration Recovery`, as set out
      in [Recording in Zoho Books](#recording-in-zoho-books).
 
@@ -44,7 +44,7 @@ Upon receipt of student group fees from UBC:
 
 Funds held for participating organizations are a liability, not GSS revenue. Only
 the total administration fee is recorded as GSS income. The Accountant records
-the following journal entries:
+journal entries 1 and 2; the net payout (3) posts from Zoho Expense:
 
 1. **When UBC's remittance arrives in Vancity:**
    - **Debit** `1170 - Vancity Chequing (2663)` for the transfer value
@@ -52,13 +52,12 @@ the following journal entries:
 2. **To recognize the administration fee:**
    - **Debit** `2230 - Student Group Fees Payable` for the total administration fee
    - **Credit** `4800 - External Organization Fees – Administration Recovery` for the total administration fee
-3. **When the net transfer is paid out:**
+3. **Net payout** (no journal entry): the approved Zoho Expense entry from step 1
+   of the procedure posts automatically:
    - **Debit** `2230 - Student Group Fees Payable` for the net transfer value
-   - **Credit** the account for the payment method used, for the net transfer value:
-     - Paid through Vancity: `1170 - Vancity Chequing (2663)`
-     - Paid through Plooto: `1130 - Plooto Clearing Account`
+   - **Credit** the paid-through account
 
-Once all three entries are posted, the organization's `2230` balance for the
+Once all three are posted, the organization's `2230` balance for the
 batch is $0.
 
 If an organization draws down its balance across multiple batches in the same
