@@ -6,13 +6,63 @@ nav_order: 2
 permalink: /tools/external-fund-transfer-fees/
 ---
 
-# External Fund Transfer Fee Calculator
+# External Fund Transfer Fees
 
-Calculate the administration fee and net transfer value for one payment batch
-administered for a participating organization, then download the PDF record to
-attach in Zoho.
+This section explains the procedure for passing student group fees collected by
+UBC on to participating organizations, net of the GSS administration fee. The
+fee calculator is at the [bottom of the page](#calculator).
 
-{% include external_fee_calculator.html %}
+---
+
+## Procedure
+
+Upon receipt of student group fees from UBC:
+
+1. **Record fees** — *General Manager*
+   - Calculate the administration fee with the [calculator](#calculator) and
+     download the PDF fee calculation.
+   - Add an expense in Zoho Expense with two attachments: (1) the PDF
+     remittance record from UBC and (2) the PDF fee calculation.
+   - Record the **net transfer value** under
+     `2230 - Student Group Fees Payable`.
+2. **Transfer fees** — *Financial Officer*
+   - Review the Zoho Expense entry.
+   - **Transfers over $1,000:** initiate the payment directly.
+   - **Transfers of $1,000 or less:** mark the expense as reimbursable so the
+     Accountant initiates the payment in Plooto.
+3. **Notify student groups** — *General Manager*
+   - Notify the student group of the transfer, attaching the PDF fee
+     calculation.
+4. **Journal entries** — *Accountant*
+   - Record the entries in `2230 - Student Group Fees Payable` and
+     `4800 - External Organization Fees – Administration Recovery`, as set out
+     in [Recording in Zoho Books](#recording-in-zoho-books).
+
+---
+
+## Recording in Zoho Books
+
+Funds held for participating organizations are a liability, not GSS revenue. Only
+the total administration fee is recorded as GSS income. The Accountant records
+the following journal entries:
+
+1. **When UBC's remittance arrives in Vancity:**
+   - **Debit** `1170 - Vancity Chequing (2663)` for the transfer value
+   - **Credit** `2230 - Student Group Fees Payable` for the transfer value *(tag the organization so balances reconcile cleanly)*
+2. **To recognize the administration fee:**
+   - **Debit** `2230 - Student Group Fees Payable` for the total administration fee
+   - **Credit** `4800 - External Organization Fees – Administration Recovery` for the total administration fee
+3. **When the net transfer is paid out:**
+   - **Debit** `2230 - Student Group Fees Payable` for the net transfer value
+   - **Credit** the account for the payment method used, for the net transfer value:
+     - Paid through Vancity: `1170 - Vancity Chequing (2663)`
+     - Paid through Plooto: `1130 - Plooto Clearing Account`
+
+Once all three entries are posted, the organization's `2230` balance for the
+batch is $0.
+
+If an organization draws down its balance across multiple batches in the same
+fiscal year, only check the $40 annual fee on the first batch.
 
 ---
 
@@ -41,20 +91,10 @@ baseline, or enter the active cumulative percentage after an annual adjustment.
 
 ---
 
-## Recording in Zoho Books
+## Calculator
 
-Funds held for participating organizations are a liability, not GSS revenue. Only
-the total administration fee is recorded as GSS income.
+Calculate the administration fee and net transfer value for one payment batch,
+then download the PDF record to attach in Zoho Expense (procedure step 1) and to
+send to the student group (step 3).
 
-1. **When funds arrive in Vancity:**
-   - **Debit** `1170 - Vancity Chequing (2663)` for the transfer value
-   - **Credit** `2230 - Student Group Fees Payable` for the transfer value *(tag the organization so balances reconcile cleanly)*
-2. **When paying out the batch:**
-   - **Debit** `2230 - Student Group Fees Payable` for the batch transfer value
-   - **Credit** `4800 - External Organization Fees – Administration Recovery` for the total administration fee
-   - **Credit** the account for the payment method used, for the net transfer value:
-     - Paid through Vancity: `1170 - Vancity Chequing (2663)`
-     - Paid through Plooto: `1130 - Plooto Clearing Account`
-
-If an organization draws down its balance across multiple batches in the same
-fiscal year, only check the $40 annual fee on the first batch.
+{% include external_fee_calculator.html %}
