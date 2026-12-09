@@ -17,6 +17,7 @@ import tempfile
 import unittest
 
 import openpyxl
+from openpyxl.workbook.defined_name import DefinedName
 
 import sys
 
@@ -29,7 +30,11 @@ import budget_checks  # noqa: E402
 ##  (1): Test workbook builder helper.  ##
 ##########################################
 # (1.1): Context manager that writes a synthetic .xlsx and opens both workbook views.
-def populate_workbook(sheets: dict[str, dict[str, object]], target_path: Path) -> None:
+def populate_workbook(
+    sheets: dict[str, dict[str, object]],
+    target_path: Path,
+    defined_names: dict[str, str] | None = None,
+) -> None:
     """Write sheets dict into an .xlsx file; (val, 's') forces text data_type."""
     wb = openpyxl.Workbook()
     if "Sheet" not in sheets:
@@ -46,6 +51,9 @@ def populate_workbook(sheets: dict[str, dict[str, object]], target_path: Path) -
                 ws[coord].data_type = "s"
             else:
                 ws[coord] = value
+
+    for name, target in (defined_names or {}).items():
+        wb.defined_names[name] = DefinedName(name, attr_text=target)
 
     wb.save(target_path)
     wb.close()
@@ -106,11 +114,12 @@ def build_assumptions_sheet(
 def make_workbook(
     sheets: dict[str, dict[str, object]],
     cached_overrides: dict[str, dict[str, object]] | None = None,
+    defined_names: dict[str, str] | None = None,
 ):
     """Build an .xlsx in a temp dir and yield (wb_formulas, wb_values, path)."""
     with tempfile.TemporaryDirectory() as tmpdir:
         xlsx_path = Path(tmpdir) / "synthetic_budget.xlsx"
-        populate_workbook(sheets, xlsx_path)
+        populate_workbook(sheets, xlsx_path, defined_names)
 
         values_path = xlsx_path
         if cached_overrides is not None:
@@ -120,7 +129,7 @@ def make_workbook(
             for sheet_name, overrides in cached_overrides.items():
                 merged.setdefault(sheet_name, {}).update(overrides)
             values_path = Path(tmpdir) / "synthetic_values.xlsx"
-            populate_workbook(merged, values_path)
+            populate_workbook(merged, values_path, defined_names)
 
         wb_formulas = openpyxl.load_workbook(xlsx_path, data_only=False)
         wb_values = openpyxl.load_workbook(values_path, data_only=True)
@@ -414,6 +423,8 @@ class BudgetChecksTests(unittest.TestCase):
                 "C10": "Extended Health",
                 "E10": 125,
                 "E11": "=125*12",
+                "B12": 6110,
+                "C12": "CPP",
                 "E12": 68500,
             },
         }
@@ -1004,6 +1015,158 @@ class BudgetChecksTests(unittest.TestCase):
         self.assertIn("No budget line", by_code[6150]["why"])
         self.assertEqual(by_code[6200]["severity"], "high")
         self.assertIn("has no budget", by_code[6200]["why"])
+
+    # (2.11): Defined names are not numeric literals.
+    def test_numeric_literals_ignore_defined_name_digits(self) -> None:
+        extract = budget_checks.extract_numeric_literals
+        self.assertEqual(extract("=EI_rate_2027*B4"), [])
+        self.assertEqual(extract("=Rate__Project_Assistant_S1_W2025*D5"), [])
+        self.assertEqual(extract("=$H$5-5*$B$11"), [("5", 5.0)])
+        self.assertEqual(extract("=964.14*1.043"), [("964.14", 964.14), ("1.043", 1.043)])
+        self.assertEqual(extract("=B4*.5+S70*30/20"), [(".5", 0.5), ("30", 30.0), ("20", 20.0)])
+
+    # (2.12): Parameters used only through a defined name count as used.
+    def test_parameters_used_via_defined_name_not_unused(self) -> None:
+        assumptions = build_assumptions_sheet(
+            [
+                ("EI rate 2027", 0.0163, datetime.date(2026, 6, 1), datetime.date(2027, 5, 31),
+                 "Published rate", "CRA"),
+                ("Orphan", 0.5, datetime.date(2026, 6, 1), datetime.date(2027, 5, 31),
+                 "Policy", "Handbook"),
+            ]
+        )
+        sheets = {
+            "Assumptions": assumptions,
+            "Driver": {"A1": "=Assumptions!$B$5+EI_rate_2027*B2", "B2": 10},
+            # Sheet-qualified Honoraria!D30 must not be read as the name HONORARIA.
+            "Honoraria": {"D30": 1},
+            "Other": {"A1": "=Honoraria!D30*2"},
+        }
+        names = {"EI_rate_2027": "Assumptions!$B$6", "HONORARIA": "'Assumptions'!$B$7"}
+        with make_workbook(sheets, defined_names=names) as (wb_form, wb_val, unused_path):
+            name_map = budget_checks.build_assumption_name_map(wb_form)
+            findings = budget_checks.check_parameters(wb_form, wb_val)
+            self.assertEqual(name_map, {"ei_rate_2027": 6, "honoraria": 7})
+            self.assertEqual(budget_checks.assumption_rows_in("=Honoraria!D30*2", name_map), [])
+            self.assertEqual(
+                budget_checks.assumption_rows_in("=HONORARIA+EI_rate_2027", name_map), [7, 6]
+            )
+
+        unused = [item for item in findings if "No budget formula uses" in item["why"]]
+        self.assertEqual(len(unused), 1)
+        self.assertIn("Orphan (B7)", unused[0]["why"])
+        self.assertNotIn("EI rate 2027", unused[0]["why"])
+
+    # (2.13): Out-of-period usage is also caught when the parameter is reached by name.
+    def test_out_of_period_usage_via_defined_name(self) -> None:
+        assumptions = build_assumptions_sheet(
+            [
+                ("CPP rate 2026", 0.0595, datetime.date(2026, 1, 1), datetime.date(2026, 12, 31),
+                 "Published rate", "CRA T4127"),
+            ]
+        )
+        sheets = {
+            "Assumptions": assumptions,
+            "10-CORP": {
+                "B14": 6150,
+                "C14": "Employer CPP",
+                "F14": "=D14*CPP_rate_2026",
+                "L14": "=D14*CPP_rate_2026",
+            },
+        }
+        with make_workbook(sheets, defined_names={"CPP_rate_2026": "Assumptions!$B$6"}) as (
+            wb_form, wb_val, unused_path,
+        ):
+            findings = budget_checks.check_parameters(wb_form, wb_val)
+
+        flagged = [item for item in findings if item["sheet"] == "10-CORP"]
+        self.assertEqual([item["cell"] for item in flagged], ["L14"])
+        self.assertIn("Jan 2027", flagged[0]["why"])
+
+    # (2.14): Period-suffixed rows ("X 2026", "X 2027") chain as one parameter.
+    def test_parameters_period_suffix_rows_chain(self) -> None:
+        base = budget_checks.param_base_name
+        self.assertEqual(base("CPP rate 2026"), "CPP rate")
+        self.assertEqual(base("Rate: Project Worker S2 W2025"), "Rate: Project Worker S2")
+        self.assertEqual(base("Rate S2026"), "Rate")
+        self.assertEqual(base("CPI"), "CPI")
+        self.assertEqual(base("Project Assistant S1"), "Project Assistant S1")
+
+        suffixed = build_assumptions_sheet(
+            [
+                ("CPP rate 2026", 0.0595, datetime.date(2026, 1, 1), datetime.date(2026, 12, 31),
+                 "Published rate", "CRA T4127"),
+                ("CPP rate 2027", 0.0610, datetime.date(2027, 1, 1), datetime.date(2027, 12, 31),
+                 "Published rate", "CRA T4127"),
+            ]
+        )
+        sheets = {
+            "Assumptions": suffixed,
+            "Driver": {"A1": "=Assumptions!$B$5+Assumptions!$B$6+Assumptions!$B$7"},
+        }
+        with make_workbook(sheets) as (wb_form, wb_val, unused_path):
+            self.assertEqual(budget_checks.check_parameters(wb_form, wb_val), [])
+
+        # A single suffixed row still lapses before the fiscal year ends.
+        lapsing = build_assumptions_sheet(
+            [
+                ("CPP rate 2026", 0.0595, datetime.date(2026, 1, 1), datetime.date(2026, 12, 31),
+                 "Published rate", "CRA T4127"),
+            ]
+        )
+        sheets_lapsing = {
+            "Assumptions": lapsing,
+            "Driver": {"A1": "=Assumptions!$B$5+Assumptions!$B$6"},
+        }
+        with make_workbook(sheets_lapsing) as (wb_form, wb_val, unused_path):
+            findings = budget_checks.check_parameters(wb_form, wb_val)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("Lapses before the fiscal year ends", findings[0]["why"])
+        self.assertEqual(findings[0]["line"], "CPP rate 2026")
+
+    # (2.15): Typed-equals-parameter matches only budget-line rows on dept tabs.
+    def test_typed_equals_parameter_only_on_budget_line_rows(self) -> None:
+        sheets = {
+            "Assumptions": {"A18": "Extended Health Prem/mo", "B18": 500},
+            "14-VPSTD": {
+                "B10": 6100,
+                "C10": "Extended Health",
+                "E10": 500,
+                # Workings table lower on the tab: no account code in column B.
+                "B40": "Event",
+                "C40": "Unit cost",
+                "E41": 500,
+            },
+        }
+        with make_workbook(sheets) as (wb_form, wb_val, unused_path):
+            findings = budget_checks.check_hard_coded(wb_form, wb_val)
+        self.assertEqual({(item["sheet"], item["cell"]) for item in findings}, {("14-VPSTD", "E10")})
+
+    # (2.16): A typed seed above a formula that builds on it is not a stray typed number.
+    def test_typed_seed_row_not_flagged_but_mid_block_is(self) -> None:
+        driver = {
+            "E69": "Honoraria defined in May 2022",
+            "E70": "Pres Annual",
+            "E71": 21769,
+            "E72": "=E71*(1+$D72)",
+            "E73": "=E72*(1+$D73)",
+            "E74": "=E73*(1+$D74)",
+            "E75": 5000,
+            "E76": "=E75*2",
+        }
+        sheets = {"Honoraria": driver}
+        with make_workbook(sheets) as (wb_form, wb_val, unused_path):
+            findings = budget_checks.check_hard_coded(wb_form, wb_val)
+        self.assertEqual({item["cell"] for item in findings}, {"E75"})
+
+    # (2.17): Datetime row labels render as ISO dates in the Line column.
+    def test_row_context_formats_datetime_labels(self) -> None:
+        sheets = {"Honoraria": {"A5": datetime.datetime(2022, 3, 1)}}
+        with make_workbook(sheets) as (wb_form, wb_val, unused_path):
+            self.assertEqual(
+                budget_checks.row_context(wb_form["Honoraria"], "Honoraria", 5),
+                (None, "2022-03-01"),
+            )
 
     # (2.9): Markdown report formatting (summary table, escaping, driver tabs).
     def test_render_markdown_summary_and_escaping(self) -> None:

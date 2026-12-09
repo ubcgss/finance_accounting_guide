@@ -86,7 +86,10 @@ The first row, **Fiscal year**, holds the fiscal year's start and end dates.
 Everything else is checked against those dates.
 
 **One row per period.** When a value changes during the fiscal year, give it
-one row for each period, with the same name. CRA payroll rates change on
+one row for each period, with the same name. The check also links rows whose
+names differ only by a trailing year or Work Learn term ("CPP rate 2026" and
+"CPP rate 2027", "W2025" and "W2026"), but the Status column only links
+identical names, so prefer the plain name. CRA payroll rates change on
 January 1, so CPP rate has a row for 2026 and a row for 2027. Together they
 cover June to May. The budget uses the 2026 row for June to December and the
 2027 row for January to May. At budget time CRA hasn't published next year's
@@ -134,7 +137,13 @@ The check flags:
 - a typed number in a row or column of formulas, such as one month of
   honoraria typed as `1768.99`;
 - a typed number that equals a parameter, such as a rent typed instead of
-  linked to the Assumptions tab.
+  linked to the Assumptions tab. On department tabs this only looks at
+  budget-line rows (a code in column B), not at workings tables below them.
+
+A link to a parameter can be a cell (`=Assumptions!B12`) or a named range
+(`=CPP_rate_2026`); the checks follow both. The first typed value of a running
+series, such as the 2022 base honoraria that later rows inflate by CPI, is not
+flagged.
 
 Fix each one by moving the number to the Assumptions tab and linking to it, or
 by replacing it with the same formula as its neighbours.

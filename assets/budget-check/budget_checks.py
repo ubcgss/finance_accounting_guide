@@ -220,13 +220,13 @@ def row_context(ws, sheet_name: str, row: int) -> tuple[int | None, str]:
     if is_dept_tab(sheet_name) or sheet_name == CONSOLIDATED:
         if row >= 4:
             code_val = as_int(ws.cell(row=row, column=2).value)
-            line_text = str(ws.cell(row=row, column=3).value or "").strip()
-            return code_val, line_text
+            return code_val, format_value(ws.cell(row=row, column=3).value).strip()
         return None, ""
     label_val = ws.cell(row=row, column=1).value
     if label_val is None:
         return None, ""
-    return None, str(label_val).strip()
+    # format_value renders datetime labels as ISO dates instead of "2022-03-01 00:00:00".
+    return None, format_value(label_val).strip()
 
 
 # (2.3): Formula sanitization and numeric literal extraction.
@@ -299,8 +299,9 @@ def extract_numeric_literals(formula: str) -> list[tuple[str, float]]:
     )
     cleaned = re.sub(r"[A-Za-z][A-Za-z0-9.]*\(", " ", cleaned)
 
-    # Match numbers (including leading-dot decimals like .5) not attached to identifiers.
-    pattern = r"(?<![A-Za-z_.])(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z_])"
+    # Match numbers (including leading-dot decimals like .5) not attached to identifiers;
+    # digits in the lookbehind keep the tail of a defined name (EI_rate_2027) from matching.
+    pattern = r"(?<![A-Za-z0-9_.])(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z_])"
     seen = set()
     literals = []
     for raw in re.findall(pattern, cleaned):
@@ -319,6 +320,42 @@ ASSUMPTIONS_REF_RE = re.compile(
     flags=re.IGNORECASE,
 )
 MONTH_HEADER_RE = re.compile(r"^\s*([A-Za-z]+)\.?(?:[\s,-]+)(\d{4})\s*$")
+ASSUMPTIONS_NAME_TARGET_RE = re.compile(
+    r"^'?Assumptions'?!\$?([A-Za-z]{1,3})\$?(\d+)$", flags=re.IGNORECASE
+)
+IDENTIFIER_RE = re.compile(r"(?<![A-Za-z0-9_.$])[A-Za-z_][A-Za-z0-9_.]*(?![A-Za-z0-9_.(])")
+
+
+def build_assumption_name_map(wb_formulas) -> dict[str, int]:
+    """Map lowercased workbook-level defined names to the Assumptions value-column row they point at."""
+    if ASSUMPTIONS not in wb_formulas.sheetnames:
+        return {}
+    header_row, col_map = find_assumptions_header(wb_formulas[ASSUMPTIONS])
+    val_col_letter = get_column_letter(col_map["Value"]) if header_row is not None else "B"
+    name_map = {}
+    for name, defined in wb_formulas.defined_names.items():
+        # Only single-cell targets on Assumptions count; ranges, #REF! and other sheets are skipped.
+        match = ASSUMPTIONS_NAME_TARGET_RE.match((defined.attr_text or "").strip())
+        if match is not None and match.group(1).upper() == val_col_letter:
+            name_map[name.casefold()] = int(match.group(2))
+    return name_map
+
+
+def assumption_rows_in(formula: str, name_map: dict[str, int]) -> list[int]:
+    """Return unique Assumptions rows a formula uses, by explicit reference or defined name."""
+    cleaned = re.sub(r'"(?:[^"]|"")*"', " ", formula)
+    rows = [int(m.group(1)) for m in ASSUMPTIONS_REF_RE.finditer(cleaned)]
+    if name_map:
+        # Dropping sheet prefixes first keeps Honoraria!D30 from reading as the name HONORARIA.
+        for token in IDENTIFIER_RE.findall(strip_strings_and_sheet_prefixes(cleaned)):
+            if token.casefold() in name_map:
+                rows.append(name_map[token.casefold()])
+    return list(dict.fromkeys(rows))
+
+
+def param_base_name(name: str) -> str:
+    """Strip one trailing period token (' 2026', ' W2025', ' S2026') so period rows chain."""
+    return re.sub(r"\s[WS]?(?:19|20)\d{2}$", "", name.strip(), flags=re.IGNORECASE)
 
 
 def find_assumptions_header(ws) -> tuple[int | None, dict[str, int]]:
@@ -504,6 +541,7 @@ def check_out_of_period_usage(
     if not dated_by_row:
         return []
 
+    name_map = build_assumption_name_map(wb_formulas)
     grouped: dict[tuple[str, int, int], list[tuple[int, int, int, str]]] = {}
 
     def inspect_formula_cell(
@@ -514,10 +552,7 @@ def check_out_of_period_usage(
         month: int,
         formula: str,
     ) -> None:
-        cleaned = re.sub(r'"(?:[^"]|"")*"', " ", formula)
-        matched_rows = list(
-            dict.fromkeys(int(m.group(1)) for m in ASSUMPTIONS_REF_RE.finditer(cleaned))
-        )
+        matched_rows = assumption_rows_in(formula, name_map)
         if not matched_rows:
             return
         month_start = datetime.date(year, month, 1)
@@ -689,13 +724,14 @@ def check_parameters(wb_formulas, wb_values) -> list[dict]:
             }
         )
 
+    # Group by base name so period rows ("CPP rate 2026", "CPP rate 2027") chain as one parameter.
     rows_by_name: dict[str, list[dict]] = {}
     for entry in param_rows:
-        rows_by_name.setdefault(entry["name"], []).append(entry)
+        rows_by_name.setdefault(param_base_name(entry["name"]).casefold(), []).append(entry)
 
     cpi_rows = [
         (float(entry["value"]), entry["vf"], entry["vu"])
-        for entry in rows_by_name.get("CPI", [])
+        for entry in rows_by_name.get("cpi", [])
         if is_number(entry["value"])
     ]
 
@@ -712,7 +748,7 @@ def check_parameters(wb_formulas, wb_values) -> list[dict]:
         vu = entry["vu"]
         basis = entry["basis"]
         source = entry["source"]
-        siblings = rows_by_name[param_name]
+        siblings = rows_by_name[param_base_name(param_name).casefold()]
         cell_ref = f"{val_col_letter}{row}"
         content = format_param_content(val_raw, vf, vu)
 
@@ -855,18 +891,16 @@ def check_parameters(wb_formulas, wb_values) -> list[dict]:
             )
 
     # Unused active parameters (skip band rows, Fiscal year, and History rows).
-    other_formulas = collect_other_sheet_formulas(wb_formulas)
-    unused_params = []
-    for entry in param_rows:
-        if entry["is_history"]:
-            continue
-        row = entry["row"]
-        cell_ref_re = re.compile(
-            rf"'?{re.escape(ASSUMPTIONS)}'?!\$?{re.escape(val_col_letter)}\$?{row}(?!\d)",
-            flags=re.IGNORECASE,
-        )
-        if not any(cell_ref_re.search(formula) is not None for formula in other_formulas):
-            unused_params.append((row, entry["name"]))
+    # A parameter is used if any formula points at it explicitly or through a defined name.
+    name_map = build_assumption_name_map(wb_formulas)
+    used_rows = set()
+    for formula in collect_other_sheet_formulas(wb_formulas):
+        used_rows.update(assumption_rows_in(formula, name_map))
+    unused_params = [
+        (entry["row"], entry["name"])
+        for entry in param_rows
+        if not entry["is_history"] and entry["row"] not in used_rows
+    ]
 
     if unused_params:
         summary_unused = ", ".join(
@@ -1037,6 +1071,14 @@ def collect_assumption_source_cells(wb_formulas) -> set[tuple[str, str]]:
     return sources
 
 
+def has_account_code(value) -> bool:
+    """Return True if a column B value is a 4-digit account code (int or numeric text)."""
+    code = as_int(value)
+    if code is None and isinstance(value, str) and value.strip().isdigit():
+        code = int(value.strip())
+    return code is not None and 1000 <= code <= 9999
+
+
 def find_matching_parameter(
     number_val: float,
     params: list[tuple[int, str, float]],
@@ -1129,6 +1171,23 @@ def find_typed_among_column_formulas(ws_form, ws_val, sheet_name: str) -> list[d
                     typed_count += 1
                     if f_cell.value != 0:
                         typed_nonzero.append((b_row, f_cell.value))
+
+            # A typed first numeric row feeding the formula right below it is the seed of a
+            # running series; text header rows above it in the block do not count.
+            numeric_rows = [
+                b_row
+                for b_row in block_rows
+                if cell_formula(ws_form.cell(row=b_row, column=col)) is not None
+                or is_number(ws_form.cell(row=b_row, column=col).value)
+            ]
+            if len(numeric_rows) > 1 and typed_nonzero and typed_nonzero[0][0] == numeric_rows[0]:
+                seed_row = numeric_rows[0]
+                below = cell_formula(ws_form.cell(row=seed_row + 1, column=col))
+                seed_ref_re = re.compile(
+                    rf"(?<![A-Za-z0-9_.:])\$?{col_letter}\$?{seed_row}(?![\d:])"
+                )
+                if below is not None and seed_ref_re.search(strip_strings_and_sheet_prefixes(below)):
+                    typed_nonzero.pop(0)
 
             numeric_total = formula_count + typed_count
             if (
@@ -1256,6 +1315,9 @@ def check_hard_coded(wb_formulas, wb_values) -> list[dict]:
                 elif is_number(f_cell.value):
                     # Skip Assumptions source cells and column B account codes on dept/Consolidated.
                     if is_source_cell or (dept_or_cons and col == 2):
+                        continue
+                    # On dept tabs, only budget-line rows match; workings tables below them do not.
+                    if dept_sheet and not has_account_code(ws.cell(row=row, column=2).value):
                         continue
                     matched_param = find_matching_parameter(float(f_cell.value), params)
                     if matched_param is not None:
