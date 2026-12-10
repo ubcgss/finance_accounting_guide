@@ -11,8 +11,8 @@ permalink: /tools/budget-check/
 The Budget Integrity Check reads the master budget workbook and lists the places
 where the budget is likely to be wrong: numbers that should come from a contract
 but don't say which, lines copied from last year instead of calculated, numbers
-typed where a formula belongs, totals that don't add up, and required costs with
-no budget. It checks the **budget itself**. Comparing the budget to actuals is a
+typed where a formula belongs, totals that don't add up, missing sheet locks,
+and required costs with no budget. It checks the **budget itself**. Comparing the budget to actuals is a
 separate monthly task (see [Monthly Task Checklist]({% link docs/monthly-tasks/index.md %})).
 
 [Open the Budget Check]({{ site.baseurl }}/assets/budget-check/){: .btn .btn-primary }
@@ -62,7 +62,7 @@ Each finding has a **severity**:
 - **High:** likely wrong. Fix it, or write down why it is right.
 - **Review:** not necessarily wrong. Check it and confirm.
 
-The report has five sections.
+The report has six sections.
 
 ### Parameters
 
@@ -152,10 +152,35 @@ by replacing it with the same formula as its neighbours.
 
 Checks that each line's annual amount equals the sum of its months, that every
 account code is in the Chart of Accounts tab, that no dashes were typed in place
-of numbers, that the Consolidated tab equals the sum of the department tabs, and
-that no formula links to another workbook. The budget must work on its own: a
-link to another file breaks when that file moves or someone else opens the
-budget.
+of numbers, that the Consolidated tab equals the sum of the department tabs in
+every column (the Annual Target, each month, and last year's budget and
+actuals), that no account code appears twice on one department tab (Consolidated
+would count it twice), and that no formula links to another workbook. The
+budget must work on its own: a link to another file breaks when that file moves
+or someone else opens the budget.
+
+### Totals and sheet protection
+
+Checks every total and net row on the department tabs and Consolidated, in
+every column from the Annual Target to last year's actuals:
+
+- each block total (for example Total Operating Income) adds up exactly the
+  budget lines above it, no more and no fewer;
+- Total Consolidated Income and Expenses add the right two totals, and each Net
+  Income row subtracts the right expenses from the right income;
+- no total holds a typed number, text such as "NA", or a blank where the lines
+  have amounts. A typed number that happens to be right today is marked
+  **review**, because it won't change when a line does;
+- every budget line sits inside a block, so no line is left out of the totals;
+- totals in the workings tables below the net rows and on the supporting tabs
+  cover the same rows as the totals beside them.
+
+It also checks the sheet locks described in
+[Budget Master Workbook]({% link docs/budget/index.md %}#what-is-locked-and-what-you-can-edit):
+each department tab and Consolidated is protected, and the totals, the Annual
+Budget column and the account codes and names are locked. These findings are
+**review**: the budget can be right without them, but nothing stops a total
+from being typed over.
 
 ### Required lines
 
