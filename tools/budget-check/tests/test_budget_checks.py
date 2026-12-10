@@ -17,6 +17,8 @@ import tempfile
 import unittest
 
 import openpyxl
+from openpyxl.styles import Protection
+from openpyxl.utils import get_column_letter
 from openpyxl.workbook.defined_name import DefinedName
 
 import sys
@@ -34,6 +36,8 @@ def populate_workbook(
     sheets: dict[str, dict[str, object]],
     target_path: Path,
     defined_names: dict[str, str] | None = None,
+    protected_sheets: set[str] | None = None,
+    unlocked_cells: dict[str, list[str]] | None = None,
 ) -> None:
     """Write sheets dict into an .xlsx file; (val, 's') forces text data_type."""
     wb = openpyxl.Workbook()
@@ -54,6 +58,13 @@ def populate_workbook(
 
     for name, target in (defined_names or {}).items():
         wb.defined_names[name] = DefinedName(name, attr_text=target)
+
+    # Cells are locked by default in Excel; sheet protection only takes effect when switched on.
+    for sheet_name in protected_sheets or set():
+        wb[sheet_name].protection.sheet = True
+    for sheet_name, coords in (unlocked_cells or {}).items():
+        for coord in coords:
+            wb[sheet_name][coord].protection = Protection(locked=False)
 
     wb.save(target_path)
     wb.close()
@@ -115,11 +126,13 @@ def make_workbook(
     sheets: dict[str, dict[str, object]],
     cached_overrides: dict[str, dict[str, object]] | None = None,
     defined_names: dict[str, str] | None = None,
+    protected_sheets: set[str] | None = None,
+    unlocked_cells: dict[str, list[str]] | None = None,
 ):
     """Build an .xlsx in a temp dir and yield (wb_formulas, wb_values, path)."""
     with tempfile.TemporaryDirectory() as tmpdir:
         xlsx_path = Path(tmpdir) / "synthetic_budget.xlsx"
-        populate_workbook(sheets, xlsx_path, defined_names)
+        populate_workbook(sheets, xlsx_path, defined_names, protected_sheets, unlocked_cells)
 
         values_path = xlsx_path
         if cached_overrides is not None:
@@ -129,7 +142,9 @@ def make_workbook(
             for sheet_name, overrides in cached_overrides.items():
                 merged.setdefault(sheet_name, {}).update(overrides)
             values_path = Path(tmpdir) / "synthetic_values.xlsx"
-            populate_workbook(merged, values_path, defined_names)
+            populate_workbook(
+                merged, values_path, defined_names, protected_sheets, unlocked_cells
+            )
 
         wb_formulas = openpyxl.load_workbook(xlsx_path, data_only=False)
         wb_values = openpyxl.load_workbook(values_path, data_only=True)
@@ -138,6 +153,86 @@ def make_workbook(
         finally:
             wb_formulas.close()
             wb_values.close()
+
+
+# (1.2): Department tab with real TOTAL/NET labels, plus the saved values Excel would store.
+TOTALS_LINE_AMOUNTS = {6: 100, 7: 50, 10: 20, 14: 80, 15: 30, 18: 10}
+# (label, row, first line row, last line row) for each simple TOTAL.
+TOTALS_BLOCKS = [
+    ("TOTAL OPERATING INCOME", 8, 6, 7),
+    ("TOTAL RESTRICTED INCOME", 11, 10, 10),
+    ("TOTAL OPERATING EXPENSES", 16, 14, 15),
+    ("TOTAL RESTRICTED EXPENSES", 19, 18, 18),
+]
+# (label, row, operator, first row, second row) for each composite row.
+TOTALS_COMPOSITES = [
+    ("TOTAL CONSOLIDATED INCOME", 12, "+", 8, 11),
+    ("TOTAL CONSOLIDATED EXPENSES", 20, "+", 16, 19),
+    ("NET OPERATING INCOME", 22, "-", 8, 16),
+    ("NET RESTRICTED INCOME", 23, "-", 11, 19),
+    ("NET CONSOLIDATED INCOME", 24, "+", 22, 23),
+]
+
+
+def build_totals_tab() -> tuple[dict[str, object], dict[str, object]]:
+    """Return (cells, cached_values) for a clean department tab; tests mutate copies of them."""
+    cells: dict[str, object] = {}
+    cached: dict[str, object] = {}
+    values: dict[tuple[int, int], float] = {}
+
+    # Lines: Annual Target (D) and Annual Budget (Q) are 12x the monthly amount.
+    for row, monthly in TOTALS_LINE_AMOUNTS.items():
+        cells[f"B{row}"] = 4000 + row
+        cells[f"C{row}"] = f"Line {row}"
+        for col in range(4, 20):
+            letter = get_column_letter(col)
+            amount = 12 * monthly if col in (4, 17) else monthly
+            values[(row, col)] = amount
+            if col == 17:
+                cells[f"Q{row}"] = f"=SUM(E{row}:P{row})"
+                cached[f"Q{row}"] = amount
+            else:
+                cells[f"{letter}{row}"] = amount
+
+    # TOTAL rows add the coded lines directly above them.
+    for label, row, first, last in TOTALS_BLOCKS:
+        cells[f"B{row}"] = label
+        for col in range(4, 20):
+            letter = get_column_letter(col)
+            values[(row, col)] = sum(values[(r, col)] for r in range(first, last + 1))
+            cells[f"{letter}{row}"] = f"=SUM({letter}{first}:{letter}{last})"
+            cached[f"{letter}{row}"] = values[(row, col)]
+
+    # Composite rows add or subtract two of the rows above.
+    for label, row, op, row_a, row_b in TOTALS_COMPOSITES:
+        cells[f"B{row}"] = label
+        for col in range(4, 20):
+            letter = get_column_letter(col)
+            sign = 1 if op == "+" else -1
+            values[(row, col)] = values[(row_a, col)] + sign * values[(row_b, col)]
+            cells[f"{letter}{row}"] = f"={letter}{row_a}{op}{letter}{row_b}"
+            cached[f"{letter}{row}"] = values[(row, col)]
+    return cells, cached
+
+
+def totals_findings(
+    cells: dict[str, object],
+    cached: dict[str, object],
+    protected: bool = True,
+    unlocked: list[str] | None = None,
+    extra_sheets: dict[str, dict[str, object]] | None = None,
+    extra_cached: dict[str, dict[str, object]] | None = None,
+) -> list[dict]:
+    """Run check_totals on a workbook holding one department tab (10-CORP) plus extras."""
+    sheets = {"10-CORP": cells, **(extra_sheets or {})}
+    overrides = {"10-CORP": cached, **(extra_cached or {})}
+    with make_workbook(
+        sheets,
+        cached_overrides=overrides,
+        protected_sheets={"10-CORP"} if protected else None,
+        unlocked_cells={"10-CORP": unlocked} if unlocked else None,
+    ) as (wb_form, wb_val, unused_path):
+        return budget_checks.check_totals(wb_form, wb_val)
 
 
 ####################################################
@@ -1236,6 +1331,224 @@ class BudgetChecksTests(unittest.TestCase):
         first_review = severities.index("review")
         self.assertTrue(all(sev == "high" for sev in severities[:first_review]))
         self.assertTrue(all(sev == "review" for sev in severities[first_review:]))
+
+
+    # (2.11): A clean, protected department tab produces no totals findings.
+    def test_totals_clean_layout(self) -> None:
+        cells, cached = build_totals_tab()
+        self.assertEqual(totals_findings(cells, cached), [])
+
+    # (2.12): Each high-severity totals rule fires on a minimal mutation.
+    def test_totals_high_rules(self) -> None:
+        # Short SUM range: D8 leaves out row 7.
+        cells, cached = build_totals_tab()
+        cells["D8"] = "=SUM(D6:D6)"
+        cached["D8"] = 1200
+        # (Rows below that still show the old value are reported separately; look at D8 only.)
+        findings = [f for f in totals_findings(cells, cached) if f["cell"] == "D8"]
+        self.assertEqual([(f["cell"], f["severity"]) for f in findings], [("D8", "high")])
+        self.assertIn("=SUM(D6:D7)", findings[0]["fix"])
+
+        # Typed number that does not match the lines above it.
+        cells, cached = build_totals_tab()
+        cells["E8"] = cached["E8"] = 999
+        findings = totals_findings(cells, cached)
+        self.assertEqual([(f["cell"], f["severity"]) for f in findings if f["cell"] == "E8"],
+                         [("E8", "high")])
+        self.assertIn("typed number", findings[0]["why"])
+
+        # Text in a total cell.
+        cells, cached = build_totals_tab()
+        cells["F16"] = cached["F16"] = "NA"
+        findings = [f for f in totals_findings(cells, cached) if f["cell"] == "F16"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "high")
+        self.assertIn("text", findings[0]["why"])
+
+        # Blank NET cell while the rows it combines are non-zero.
+        cells, cached = build_totals_tab()
+        cells["G22"] = cached["G22"] = None
+        findings = [f for f in totals_findings(cells, cached) if f["cell"] == "G22"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "high")
+        self.assertIn("empty", findings[0]["why"])
+
+        # Composite with the wrong row, then with the wrong sign.
+        for bad_formula in ("=H8-H10", "=H8+H16"):
+            cells, cached = build_totals_tab()
+            cells["H22"] = bad_formula
+            findings = [f for f in totals_findings(cells, cached) if f["cell"] == "H22"]
+            self.assertEqual(len(findings), 1, bad_formula)
+            self.assertEqual(findings[0]["severity"], "high")
+            self.assertIn("=H8-H16", findings[0]["fix"])
+
+        # Correct formula whose saved value is stale.
+        cells, cached = build_totals_tab()
+        cached["I16"] = 1
+        findings = [f for f in totals_findings(cells, cached) if f["cell"] == "I16"]
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "high")
+        self.assertIn("shows 1.00", findings[0]["why"])
+
+        # Coded line stranded between two label rows is outside every TOTAL block.
+        cells, cached = build_totals_tab()
+        cells["B21"], cells["C21"] = 4021, "Stray line"
+        findings = totals_findings(cells, cached)
+        self.assertEqual([(f["cell"], f["code"], f["severity"]) for f in findings],
+                         [("B21", 4021, "high")])
+        self.assertIn("left out of the totals", findings[0]["why"])
+
+    # (2.13): A typed total that matches today is a review item, not an error.
+    def test_totals_typed_number_that_matches_is_review(self) -> None:
+        cells, cached = build_totals_tab()
+        cells["D8"] = cached["D8"] = 1800
+        findings = totals_findings(cells, cached)
+        self.assertEqual([(f["cell"], f["severity"]) for f in findings], [("D8", "review")])
+        self.assertIn("won't update", findings[0]["why"])
+
+    # (2.14): Side tables below the nets - parallel totals and value check.
+    def test_totals_side_table_parallel_and_value_rules(self) -> None:
+        cells, cached = build_totals_tab()
+        for col in "GHIJ":
+            for row in range(30, 34):
+                cells[f"{col}{row}"] = 1
+            cells[f"{col}34"] = f"=SUM({col}30:{col}33)"
+            cached[f"{col}34"] = 4
+        # I34 stops one row short, like I111 =SUM(I99:I108) next to 99:110.
+        cells["I34"] = "=SUM(I30:I32)"
+        cached["I34"] = 3
+        findings = totals_findings(cells, cached)
+        self.assertEqual([(f["cell"], f["severity"]) for f in findings], [("I34", "high")])
+        self.assertIn("rows 30 to 33", findings[0]["why"])
+
+        # Same-range totals are fine, but a stale saved value is caught by the value rule.
+        cells["I34"] = "=SUM(I30:I33)"
+        cached["I34"] = 4
+        cached["G34"] = 99
+        findings = totals_findings(cells, cached)
+        self.assertEqual([(f["cell"], f["severity"]) for f in findings], [("G34", "high")])
+
+    # (2.15): Supporting tabs - rate numbers next to sums must not trigger findings.
+    def test_totals_supporting_tab_regression(self) -> None:
+        cells, cached = build_totals_tab()
+        supporting = {
+            "CPP EI RRSP": {
+                "B5": 0.0505, "C5": 100, "D5": 10,
+                "B6": 0.0495, "C6": 200, "D6": 20,
+                "B7": 0.0505, "C7": 300, "D7": 30,
+                "B8": 0.0495, "C8": 400, "D8": 40,
+                "C9": "=SUM(C5:C8)", "D9": "=SUM(D5:D8)",
+            }
+        }
+        findings = totals_findings(
+            cells, cached,
+            extra_sheets=supporting,
+            extra_cached={"CPP EI RRSP": {"C9": 1000, "D9": 100}},
+        )
+        self.assertEqual(findings, [])
+
+    # (2.16): Layout review - labels missing, or composite parts missing.
+    def test_totals_layout_review(self) -> None:
+        # Five coded rows and no TOTAL labels at all.
+        cells = {}
+        for row in range(5, 10):
+            cells[f"B{row}"] = 4000 + row
+            cells[f"C{row}"] = f"Line {row}"
+        findings = totals_findings(cells, {}, protected=True)
+        self.assertEqual([(f["cell"], f["severity"]) for f in findings], [("", "review")])
+        self.assertIn("layout", findings[0]["why"])
+
+        # A NET row whose TOTAL rows were renamed.
+        cells, cached = build_totals_tab()
+        cells["B16"] = "OPERATING EXPENSES SUBTOTAL"
+        findings = totals_findings(cells, cached)
+        reviews = [f for f in findings if f["cell"] == ""]
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0]["severity"], "review")
+
+    # (2.17): Sheet protection - unprotected tabs, unlocked total cells, Consolidated formulas.
+    def test_totals_protection_rules(self) -> None:
+        # Unprotected department tab: one review with no cell.
+        cells, cached = build_totals_tab()
+        findings = totals_findings(cells, cached, protected=False)
+        self.assertEqual([(f["sheet"], f["cell"], f["severity"]) for f in findings],
+                         [("10-CORP", "", "review")])
+
+        # Protected tab with an unlocked total cell: one review listing it.
+        findings = totals_findings(cells, cached, unlocked=["D8", "E8"])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "review")
+        self.assertEqual(findings[0]["cell"], "D8, E8")
+        self.assertIn("2 ", findings[0]["why"])
+
+        # Unlocked Q on a line row and unlocked code cell are flagged too.
+        findings = totals_findings(cells, cached, unlocked=["Q6", "B7"])
+        self.assertEqual(findings[0]["cell"], "Q6, B7")
+
+        # Editable-by-design cells on line rows (D..P, R, S, T) are not flagged,
+        # even when one of them holds a formula.
+        cells["E7"] = "=$D7/12"
+        cached["E7"] = 50
+        findings = totals_findings(cells, cached, unlocked=["E6", "E7", "F7", "D6", "R6", "S6", "T6"])
+        self.assertEqual(findings, [])
+
+        # Consolidated with an unlocked formula cell is flagged, protected or not.
+        consolidated = {
+            "B4": 4006, "C4": "Line 6", "D4": "=SUMIF('10-CORP'!$B:$B,$B4,'10-CORP'!D:D)",
+        }
+        with make_workbook(
+            {"Consolidated": consolidated},
+            cached_overrides={"Consolidated": {"D4": 1200}},
+            protected_sheets={"Consolidated"},
+            unlocked_cells={"Consolidated": ["D4"]},
+        ) as (wb_form, wb_val, unused_path):
+            findings = budget_checks.check_totals(wb_form, wb_val)
+        self.assertEqual([(f["sheet"], f["cell"], f["severity"]) for f in findings],
+                         [("Consolidated", "D4", "review")])
+        self.assertIn("unlocked", findings[0]["why"])
+
+    # (2.18): Consolidated is compared with the department tabs in every column, not only D.
+    def test_consistency_consolidated_other_columns_and_duplicate_codes(self) -> None:
+        sheets = {
+            "Chart of Accounts - Accounts": {"A1": 4000, "A2": 4100},
+            "10-CORP": {
+                "B4": 4000, "C4": "Fees", "D4": 100, "R4": 400,
+                "B5": 4100, "C5": "Interest", "D5": 50, "E5": 50, "R5": 10,
+                "B9": 4100, "C9": "Interest again", "D9": 0,
+            },
+            "Consolidated": {
+                "B4": 4000, "C4": "Fees", "D4": 100, "R4": 500,
+                "B5": 4100, "C5": "Interest", "D5": 50, "E5": 50, "R5": 10,
+            },
+        }
+        with make_workbook(sheets) as (wb_form, wb_val, unused_path):
+            findings = budget_checks.check_consistency(wb_form, wb_val)
+
+        # Only column R differs for 4000: one finding anchored on R4.
+        code_4000 = [f for f in findings if f["code"] == 4000 and f["sheet"] == "Consolidated"]
+        self.assertEqual([(f["cell"], f["severity"]) for f in code_4000], [("R4", "high")])
+
+        # Code 4100 appears twice on 10-CORP: flagged at the second row's B cell.
+        duplicates = [f for f in findings if f["cell"] == "B9"]
+        self.assertEqual(len(duplicates), 1)
+        self.assertEqual(duplicates[0]["severity"], "high")
+        self.assertIn("counts both rows", duplicates[0]["why"])
+
+        # With several differing columns, one finding names them all.
+        sheets["Consolidated"]["D4"] = 150
+        sheets["Consolidated"]["E4"] = 20
+        with make_workbook(sheets) as (wb_form, wb_val, unused_path):
+            findings = budget_checks.check_consistency(wb_form, wb_val)
+        code_4000 = [f for f in findings if f["code"] == 4000 and f["sheet"] == "Consolidated"]
+        self.assertEqual([f["cell"] for f in code_4000], ["D4"])
+        self.assertIn("E (", code_4000[0]["why"])
+        self.assertIn("R (", code_4000[0]["why"])
+
+    # (2.19): The report has a section for the totals check.
+    def test_render_markdown_has_totals_section(self) -> None:
+        md = budget_checks.render_markdown([], "Master.xlsx", "2026-12-10 09:00")
+        self.assertIn("## Totals and sheet protection", md)
+        self.assertIn("| Totals and sheet protection | 0 | 0 |", md)
 
 
 if __name__ == "__main__":

@@ -12,12 +12,13 @@
 
 import argparse
 import calendar
+from collections import Counter
 import datetime
 from pathlib import Path
 import re
 
 import openpyxl
-from openpyxl.utils import coordinate_to_tuple, get_column_letter
+from openpyxl.utils import column_index_from_string, coordinate_to_tuple, get_column_letter
 
 
 #########################################
@@ -71,6 +72,7 @@ CHECK_ORDER = (
     "rolled_forward",
     "hard_coded",
     "consistency",
+    "totals",
     "required_lines",
 )
 CHECK_TITLES = {
@@ -78,6 +80,7 @@ CHECK_TITLES = {
     "rolled_forward": "Rolled-forward formulas",
     "hard_coded": "Hard-coded numbers",
     "consistency": "Internal consistency",
+    "totals": "Totals and sheet protection",
     "required_lines": "Required lines",
 }
 DRIVER_TAB_SET = set(DRIVER_TABS)
@@ -102,6 +105,37 @@ MONTH_NAME_MAP = {
     "nov": 11, "november": 11,
     "dec": 12, "december": 12,
 }
+
+# (1.3): Totals-row layout, Consolidated tie-out columns, and listing limits.
+# Columns D..S (indexes 4..19): Annual Target, 12 months, Annual Budget, prior-year columns.
+# Column T (20) holds notes and is never checked.
+TOTAL_COLUMNS = tuple(range(4, 20))
+# Consolidated is compared with the department tabs in D..P plus R and S (Q is its own sum).
+TIE_OUT_COLUMNS = tuple(range(4, 17)) + (18, 19)
+ANNUAL_BUDGET_COL = 17
+MAX_LISTED_CELLS = 10
+# Labels (column B text, upper case) of totals that simply add the coded lines above them.
+SIMPLE_TOTAL_LABELS = (
+    "TOTAL OPERATING INCOME",
+    "TOTAL RESTRICTED INCOME",
+    "TOTAL OPERATING EXPENSES",
+    "TOTAL RESTRICTED EXPENSES",
+)
+# Rows that combine two other rows: label -> (operator, first label, second label).
+COMPOSITE_ROWS = {
+    "TOTAL CONSOLIDATED INCOME": ("+", "TOTAL OPERATING INCOME", "TOTAL RESTRICTED INCOME"),
+    "TOTAL CONSOLIDATED EXPENSES": ("+", "TOTAL OPERATING EXPENSES", "TOTAL RESTRICTED EXPENSES"),
+    "NET OPERATING INCOME": ("-", "TOTAL OPERATING INCOME", "TOTAL OPERATING EXPENSES"),
+    "NET RESTRICTED INCOME": ("-", "TOTAL RESTRICTED INCOME", "TOTAL RESTRICTED EXPENSES"),
+    "NET CONSOLIDATED INCOME": ("+", "NET OPERATING INCOME", "NET RESTRICTED INCOME"),
+}
+# Same-sheet SUM over one column, e.g. SUM(I99:I110); a sheet prefix (with "!") never matches.
+COLUMN_SUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])SUM\(\$?([A-Za-z]{1,3})\$?(\d+):\$?([A-Za-z]{1,3})\$?(\d+)\)",
+    flags=re.IGNORECASE,
+)
+# A cell whose whole formula is one SUM over a same-sheet range (after normalize_formula).
+WHOLE_SUM_RE = re.compile(r"SUM\(([A-Z]{1,3})(\d+):([A-Z]{1,3})(\d+)\)")
 
 
 ##############################################
@@ -1499,6 +1533,7 @@ def check_consistency(wb_formulas, wb_values) -> list[dict]:
     for sheet_name in target_sheets:
         ws_form = wb_formulas[sheet_name]
         ws_val = wb_values[sheet_name]
+        first_row_of_code = {}
 
         for row in range(4, ws_form.max_row + 1):
             code_val = as_int(ws_form.cell(row=row, column=2).value)
@@ -1537,6 +1572,28 @@ def check_consistency(wb_formulas, wb_values) -> list[dict]:
 
             if code_val is None:
                 continue
+
+            # A code repeated on one department tab is counted twice by Consolidated's SUMIF.
+            if sheet_name != CONSOLIDATED:
+                if code_val in first_row_of_code:
+                    findings.append(
+                        make_finding(
+                            check="consistency",
+                            severity="high",
+                            sheet=sheet_name,
+                            cell=f"B{row}",
+                            code=code_val,
+                            line=line_name,
+                            content=str(code_val),
+                            why=(
+                                f"Code {code_val} is already on row {first_row_of_code[code_val]} "
+                                f"of {sheet_name}; Consolidated's SUMIF counts both rows."
+                            ),
+                            fix="Merge the two rows into one line or give one of them its own code.",
+                        )
+                    )
+                else:
+                    first_row_of_code[code_val] = row
 
             # Chart of Accounts code check (grouped once per missing code).
             if coa_codes is not None and code_val not in coa_codes:
@@ -1590,10 +1647,12 @@ def check_consistency(wb_formulas, wb_values) -> list[dict]:
                         )
                     )
 
+            # Keep every tie-out column's value so Consolidated can be compared column by column.
+            col_vals = {col: ws_val.cell(row=row, column=col).value for col in TIE_OUT_COLUMNS}
             if sheet_name == CONSOLIDATED:
-                cons_by_code[code_val] = (row, line_name, d_val)
+                cons_by_code[code_val] = (row, line_name, col_vals)
             else:
-                dept_by_code.setdefault(code_val, []).append((sheet_name, row, line_name, d_val))
+                dept_by_code.setdefault(code_val, []).append((sheet_name, row, line_name, col_vals))
 
     for code_val, occurrences in missing_coa_by_code.items():
         first_sheet, first_cell, first_line = occurrences[0]
@@ -1613,31 +1672,54 @@ def check_consistency(wb_formulas, wb_values) -> list[dict]:
         )
 
     if not cached_missing and CONSOLIDATED in wb_values.sheetnames:
-        for code_val, (c_row, c_line, c_d) in cons_by_code.items():
+        for code_val, (c_row, c_line, c_vals) in cons_by_code.items():
             dept_entries = dept_by_code.get(code_val, [])
-            dept_sum = sum(float(d) for unused_s, unused_r, unused_l, d in dept_entries if is_number(d))
-            c_num = float(c_d) if is_number(c_d) else 0.0
-            if abs(c_num - dept_sum) > MONEY_TOLERANCE:
+            # Non-numbers (blank, text) count as zero on both sides.
+            mismatches = []
+            for col in TIE_OUT_COLUMNS:
+                dept_sum = sum(
+                    float(vals[col]) for unused_s, unused_r, unused_l, vals in dept_entries
+                    if is_number(vals[col])
+                )
+                c_num = float(c_vals[col]) if is_number(c_vals[col]) else 0.0
+                if abs(c_num - dept_sum) > MONEY_TOLERANCE:
+                    mismatches.append((col, c_num, dept_sum))
+            if mismatches:
+                first_col, c_num, dept_sum = mismatches[0]
+                first_letter = get_column_letter(first_col)
+                col_name = "Annual Target" if first_col == 4 else f"column {first_letter}"
+                why = (
+                    f"Consolidated {col_name} ({c_num:,.2f}) does not match the sum "
+                    f"of department tabs ({dept_sum:,.2f}) for code {code_val}."
+                )
+                if len(mismatches) > 1:
+                    others = ", ".join(
+                        f"{get_column_letter(col)} (Consolidated {c:,.2f} vs departments {d:,.2f})"
+                        for col, c, d in mismatches[1:]
+                    )
+                    why += f" Also different in: {others}."
+                fix = (
+                    f"Update Consolidated {first_letter}{c_row} to sum column {first_letter} "
+                    "across all department tabs"
+                )
+                fix += ", and check the other columns listed." if len(mismatches) > 1 else "."
                 findings.append(
                     make_finding(
                         check="consistency",
                         severity="high",
                         sheet=CONSOLIDATED,
-                        cell=f"D{c_row}",
+                        cell=f"{first_letter}{c_row}",
                         code=code_val,
                         line=c_line,
-                        content=format_value(c_d),
-                        why=(
-                            f"Consolidated Annual Target ({c_num:,.2f}) does not match the sum "
-                            f"of department tabs ({dept_sum:,.2f}) for code {code_val}."
-                        ),
-                        fix=f"Update Consolidated D{c_row} to sum column D across all department tabs.",
+                        content=format_value(c_vals[first_col]),
+                        why=why,
+                        fix=fix,
                     )
                 )
 
         for code_val, entries in dept_by_code.items():
             if code_val not in cons_by_code:
-                for sheet_name, d_row, d_line, d_val in entries:
+                for sheet_name, d_row, d_line, d_vals in entries:
                     findings.append(
                         make_finding(
                             check="consistency",
@@ -1646,7 +1728,7 @@ def check_consistency(wb_formulas, wb_values) -> list[dict]:
                             cell=f"D{d_row}",
                             code=code_val,
                             line=d_line,
-                            content=format_value(d_val),
+                            content=format_value(d_vals[4]),
                             why=f"Code {code_val} exists on {sheet_name} but is missing from Consolidated.",
                             fix=f"Add account code {code_val} to Consolidated so it is included in totals.",
                         )
@@ -1655,7 +1737,422 @@ def check_consistency(wb_formulas, wb_values) -> list[dict]:
     return findings
 
 
-# (3.5): Rule 5 - Required annual budget lines on Consolidated.
+# (3.5): Rule 5 - Totals rows, side-table sums, and sheet protection.
+def normalize_label(value) -> str:
+    """Upper-case a column B label and collapse spacing so label matching ignores case."""
+    if not isinstance(value, str):
+        return ""
+    # split() with no argument breaks on any run of whitespace, so join() re-spaces cleanly.
+    return " ".join(value.upper().split())
+
+
+def normalize_formula(formula: str) -> str:
+    """Drop the leading '=', every '$' and every space, and upper-case, so formulas compare."""
+    text = formula.replace("$", "").replace(" ", "").upper()
+    return text[1:] if text.startswith("=") else text
+
+
+def cached_number(ws_val, row: int, col: int) -> float:
+    """Return a cell's saved value as a float, counting blanks and text as zero."""
+    value = ws_val.cell(row=row, column=col).value
+    return float(value) if is_number(value) else 0.0
+
+
+def list_cells(coords: list[str]) -> str:
+    """Show the first few cell references and how many more there are."""
+    shown = ", ".join(coords[:MAX_LISTED_CELLS])
+    extra = len(coords) - MAX_LISTED_CELLS
+    return f"{shown} (+{extra} more)" if extra > 0 else shown
+
+
+def totals_finding(sheet, cell, line, severity, content, why, fix, code=None) -> dict:
+    """Build a finding for the totals check (code is None on TOTAL/NET rows)."""
+    return make_finding(
+        check="totals",
+        severity=severity,
+        sheet=sheet,
+        cell=cell,
+        code=code,
+        line=line,
+        content=content,
+        why=why,
+        fix=fix,
+    )
+
+
+def find_total_layout(ws_form) -> dict:
+    """Locate TOTAL/NET label rows, coded line rows, and each TOTAL's block of lines."""
+    label_rows = {}
+    coded_rows = []
+    for row in range(4, ws_form.max_row + 1):
+        raw = ws_form.cell(row=row, column=2).value
+        if as_int(raw) is not None:
+            coded_rows.append(row)
+            continue
+        label = normalize_label(raw)
+        # Header rows also have text in column B; only the known TOTAL/NET labels count.
+        is_known = label in SIMPLE_TOTAL_LABELS or label in COMPOSITE_ROWS
+        if is_known and label not in label_rows:
+            label_rows[label] = row
+
+    # The checked area ends at the last NET row (or the last TOTAL row if there is no NET row).
+    net_rows = [row for label, row in label_rows.items() if label.startswith("NET ")]
+    if net_rows:
+        last_row = max(net_rows)
+    else:
+        last_row = max(label_rows.values()) if label_rows else None
+
+    # A simple TOTAL's block = the unbroken run of coded rows directly above it.
+    coded_set = set(coded_rows)
+    blocks = {}
+    for label in SIMPLE_TOTAL_LABELS:
+        if label not in label_rows:
+            continue
+        total_row = label_rows[label]
+        first = total_row
+        while first - 1 in coded_set:
+            first -= 1
+        if first < total_row:
+            blocks[label] = (first, total_row - 1)
+
+    line_rows = [row for row in coded_rows if last_row is not None and row <= last_row]
+    return {
+        "label_rows": label_rows,
+        "blocks": blocks,
+        "line_rows": line_rows,
+        "coded_count": len(coded_rows),
+        "last_row": last_row,
+    }
+
+
+def expected_total(label: str, layout: dict, ws_val, col: int) -> dict | None:
+    """Return the recomputed value and accepted formulas for one TOTAL/NET cell, or None."""
+    rows = layout["label_rows"]
+    row = rows[label]
+    letter = get_column_letter(col)
+    if label in layout["blocks"]:
+        first, last = layout["blocks"][label]
+        value = sum(cached_number(ws_val, r, col) for r in range(first, last + 1))
+        preferred = f"SUM({letter}{first}:{letter}{last})"
+        meaning = f"rows {first} to {last} add up to"
+    elif label in COMPOSITE_ROWS:
+        op, label_a, label_b = COMPOSITE_ROWS[label]
+        if label_a not in rows or label_b not in rows:
+            return None
+        row_a, row_b = rows[label_a], rows[label_b]
+        # Compare with what the two rows show now, so one wrong total is reported only once.
+        value_a = cached_number(ws_val, row_a, col)
+        value_b = cached_number(ws_val, row_b, col)
+        value = value_a + value_b if op == "+" else value_a - value_b
+        preferred = f"{letter}{row_a}{op}{letter}{row_b}"
+        word = "plus" if op == "+" else "minus"
+        meaning = f"row {row_a} {word} row {row_b} comes to"
+    else:
+        return None
+    accepted = {preferred}
+    # The Annual Budget column may add its own row across the months instead.
+    if col == ANNUAL_BUDGET_COL:
+        accepted.add(f"SUM(E{row}:P{row})")
+    return {"value": value, "accepted": accepted, "preferred": preferred, "meaning": meaning}
+
+
+def tab_values_missing(ws_form, ws_val, last_row: int | None) -> bool:
+    """Return True if the tab has formulas in D..S but none of them has a saved value."""
+    end_row = last_row if last_row is not None else ws_form.max_row
+    formula_count = 0
+    for form_row in ws_form.iter_rows(min_row=4, max_row=end_row, min_col=4, max_col=19):
+        for cell in form_row:
+            if cell_formula(cell) is None:
+                continue
+            formula_count += 1
+            if ws_val.cell(row=cell.row, column=cell.column).value is not None:
+                return False
+    return formula_count > 0
+
+
+def check_total_cell(ws_form, ws_val, sheet_name, line, row, col, spec, values_ok) -> dict | None:
+    """Check one TOTAL/NET cell in D..S and return at most one finding for it."""
+    f_cell = ws_form.cell(row=row, column=col)
+    coord = f"{get_column_letter(col)}{row}"
+    expected = spec["value"]
+    preferred = spec["preferred"]
+    formula = cell_formula(f_cell)
+    value = f_cell.value
+
+    if formula is not None:
+        if normalize_formula(formula) not in spec["accepted"]:
+            return totals_finding(
+                sheet_name, coord, line, "high", formula,
+                f"{coord} should be ={preferred}; its formula is different, so a line or "
+                "total may be left out or the wrong rows used.",
+                f"Set {coord} to ={preferred}.",
+            )
+        saved = ws_val.cell(row=row, column=col).value
+        if not values_ok or saved is None:
+            return None
+        if not is_number(saved):
+            return totals_finding(
+                sheet_name, coord, line, "high", formula,
+                f"{coord} shows '{saved}' instead of a number.",
+                "Fix the error in the lines this total uses, then recalculate in Excel.",
+            )
+        if abs(float(saved) - expected) > MONEY_TOLERANCE:
+            return totals_finding(
+                sheet_name, coord, line, "high", formula,
+                f"{coord} shows {float(saved):,.2f}, but {spec['meaning']} {expected:,.2f}.",
+                "Recalculate in Excel (Ctrl+Alt+F9) and save; if it still differs, "
+                f"set {coord} to ={preferred}.",
+            )
+        return None
+
+    if is_number(value):
+        if not values_ok:
+            return totals_finding(
+                sheet_name, coord, line, "review", format_value(value),
+                f"{coord} is a typed number, not a formula, so it will not update when the "
+                "lines change. Saved values are missing, so it could not be compared.",
+                f"Replace it with the formula ={preferred}.",
+            )
+        if abs(float(value) - expected) > MONEY_TOLERANCE:
+            return totals_finding(
+                sheet_name, coord, line, "high", format_value(value),
+                f"{coord} is a typed number ({float(value):,.2f}), but {spec['meaning']} "
+                f"{expected:,.2f}.",
+                f"Replace it with the formula ={preferred}.",
+            )
+        return totals_finding(
+            sheet_name, coord, line, "review", format_value(value),
+            f"{coord} is a typed number ({float(value):,.2f}). It matches today, but it "
+            "won't update when lines change.",
+            f"Replace it with the formula ={preferred}.",
+        )
+
+    if is_empty_value(value):
+        if values_ok and abs(expected) > MONEY_TOLERANCE:
+            return totals_finding(
+                sheet_name, coord, line, "high", "",
+                f"{coord} is empty, but {spec['meaning']} {expected:,.2f}.",
+                f"Enter the formula ={preferred}.",
+            )
+        return None
+
+    return totals_finding(
+        sheet_name, coord, line, "high", format_value(value),
+        f"{coord} holds the text '{format_value(value)}' instead of a number, so the "
+        "totals that use it treat it as zero or show an error.",
+        f"Replace it with the formula ={preferred}.",
+    )
+
+
+def check_total_rows(ws_form, ws_val, sheet_name: str, layout: dict, values_ok: bool) -> list[dict]:
+    """Check every TOTAL/NET row in D..S, plus coded lines left out of every TOTAL block."""
+    findings = []
+    for label, row in layout["label_rows"].items():
+        line = format_value(ws_form.cell(row=row, column=2).value).strip()
+        # Whether the row's parts exist does not depend on the column, so test column D once.
+        if expected_total(label, layout, ws_val, TOTAL_COLUMNS[0]) is None:
+            continue
+        for col in TOTAL_COLUMNS:
+            spec = expected_total(label, layout, ws_val, col)
+            finding = check_total_cell(
+                ws_form, ws_val, sheet_name, line, row, col, spec, values_ok
+            )
+            if finding is not None:
+                findings.append(finding)
+
+    # Every coded line must sit inside one TOTAL block, or it is left out of the totals.
+    in_block = set()
+    for first, last in layout["blocks"].values():
+        in_block.update(range(first, last + 1))
+    for row in layout["line_rows"]:
+        if row in in_block:
+            continue
+        code_val, line_name = row_context(ws_form, sheet_name, row)
+        findings.append(
+            totals_finding(
+                sheet_name, f"B{row}", line_name, "high", str(code_val),
+                f"Row {row} is not inside any TOTAL block, so it is left out of the totals.",
+                "Move the line into a block directly above its TOTAL row (no blank or label "
+                "rows in between), or add it to the total formula.",
+                code=code_val,
+            )
+        )
+
+    # One review per tab when the layout does not look like the template.
+    labels = layout["label_rows"]
+    parts_missing = any(
+        label_a not in labels or label_b not in labels
+        for label, (unused_op, label_a, label_b) in COMPOSITE_ROWS.items()
+        if label in labels
+    )
+    no_totals = not labels and layout["coded_count"] >= 5
+    if parts_missing or no_totals:
+        findings.append(
+            totals_finding(
+                sheet_name, "", "", "review", "",
+                "Some TOTAL or NET rows could not be found by their label in column B, so "
+                "the totals on this tab were not fully checked. Was the layout changed?",
+                "Check that the TOTAL and NET rows still carry their standard labels in column B.",
+            )
+        )
+    return findings
+
+
+def check_side_tables(ws_form, ws_val, sheet_name: str, first_row: int, values_ok: bool) -> list[dict]:
+    """Check column SUMs from first_row down: parallel totals must add the same rows."""
+    findings = []
+    by_row = {}
+    for form_row in ws_form.iter_rows(min_row=first_row, max_row=ws_form.max_row):
+        for cell in form_row:
+            formula = cell_formula(cell)
+            if formula is None:
+                continue
+            letter = get_column_letter(cell.column)
+            for match in COLUMN_SUM_RE.finditer(formula):
+                col_a, start, col_b, end = match.groups()
+                start, end = int(start), int(end)
+                # Only vertical sums in the cell's own column that sit above the cell count.
+                if col_a.upper() == letter and col_b.upper() == letter and start <= end < cell.row:
+                    by_row.setdefault(cell.row, []).append((cell, (start, end), formula))
+
+    # Parallel totals: the same row's sums should all add the same rows.
+    for row, entries in by_row.items():
+        counts = Counter(bounds for unused_cell, bounds, unused_f in entries).most_common(2)
+        common_bounds, common_count = counts[0]
+        # Skip ties and one-off sums: without a clear majority we cannot say which is wrong.
+        if common_count < 2 or (len(counts) > 1 and counts[1][1] == common_count):
+            continue
+        reported = set()
+        for cell, bounds, formula in entries:
+            if bounds == common_bounds or cell.coordinate in reported:
+                continue
+            reported.add(cell.coordinate)
+            letter = get_column_letter(cell.column)
+            findings.append(
+                totals_finding(
+                    sheet_name, cell.coordinate, "", "high", formula,
+                    f"The other totals in row {row} add rows {common_bounds[0]} to "
+                    f"{common_bounds[1]}, but {cell.coordinate} adds rows {bounds[0]} to {bounds[1]}.",
+                    f"Change {cell.coordinate} to =SUM({letter}{common_bounds[0]}:"
+                    f"{letter}{common_bounds[1]}) if the same rows should be included.",
+                )
+            )
+
+    # Value rule: a plain =SUM(range) must show the sum of the values in that range.
+    if values_ok:
+        for form_row in ws_form.iter_rows(min_row=first_row, max_row=ws_form.max_row):
+            for cell in form_row:
+                formula = cell_formula(cell)
+                if formula is None:
+                    continue
+                match = WHOLE_SUM_RE.fullmatch(normalize_formula(formula))
+                saved = ws_val.cell(row=cell.row, column=cell.column).value
+                if match is None or not is_number(saved):
+                    continue
+                col_a, row_a, col_b, row_b = match.groups()
+                total = 0.0
+                for val_row in ws_val.iter_rows(
+                    min_row=int(row_a), max_row=min(int(row_b), ws_val.max_row),
+                    min_col=column_index_from_string(col_a),
+                    max_col=min(column_index_from_string(col_b), ws_val.max_column),
+                ):
+                    total += sum(float(c.value) for c in val_row if is_number(c.value))
+                if abs(float(saved) - total) > MONEY_TOLERANCE:
+                    findings.append(
+                        totals_finding(
+                            sheet_name, cell.coordinate, "", "high", formula,
+                            f"{cell.coordinate} shows {float(saved):,.2f}, but the cells it "
+                            f"adds up come to {total:,.2f}.",
+                            "Recalculate in Excel (Ctrl+Alt+F9) and save; if it still differs, "
+                            "check the formula's range.",
+                        )
+                    )
+    return findings
+
+
+def check_protection(ws_form, sheet_name: str, layout: dict) -> list[dict]:
+    """Check that department tabs and Consolidated are protected and their formulas locked."""
+    findings = []
+    protected = bool(ws_form.protection.sheet)
+    if not protected:
+        findings.append(
+            totals_finding(
+                sheet_name, "", "", "review", "",
+                "This tab is not protected, so formulas and totals can be typed over by accident.",
+                (
+                    "In Excel choose Review > Protect Sheet; every cell on Consolidated stays locked."
+                    if sheet_name == CONSOLIDATED
+                    else "In Excel choose Review > Protect Sheet after locking the totals, the "
+                    "Annual Budget column and the account codes and names."
+                ),
+            )
+        )
+
+    unlocked = []
+    if sheet_name == CONSOLIDATED:
+        # Consolidated is all formulas: none of them should be editable, protected or not.
+        for sheet_row in ws_form.iter_rows():
+            for cell in sheet_row:
+                if cell_formula(cell) is not None and cell.protection.locked is False:
+                    unlocked.append(cell.coordinate)
+        what = "formula cells on Consolidated"
+    elif protected:
+        # On department tabs only totals, Annual Budget, codes and names must stay locked;
+        # months, targets, prior-year columns and notes are editable by design.
+        total_rows = set(layout["label_rows"].values())
+        line_rows = set(layout["line_rows"])
+        for row in sorted(total_rows | line_rows):
+            cols = set()
+            if row in total_rows:
+                cols.update(TOTAL_COLUMNS)
+            if row in line_rows:
+                cols.update((2, 3, ANNUAL_BUDGET_COL))
+            for col in sorted(cols):
+                if ws_form.cell(row=row, column=col).protection.locked is False:
+                    unlocked.append(f"{get_column_letter(col)}{row}")
+        what = "total, Annual Budget, account code or line name cells"
+    if unlocked:
+        findings.append(
+            totals_finding(
+                sheet_name, list_cells(unlocked), "", "review", "",
+                f"{len(unlocked)} {what} are unlocked, so anyone can type over them "
+                "without Excel warning them.",
+                "Select those cells, open Format Cells > Protection, tick Locked, and "
+                "protect the sheet again.",
+            )
+        )
+    return findings
+
+
+def check_totals(wb_formulas, wb_values) -> list[dict]:
+    """Check TOTAL/NET rows, side-table sums on supporting tabs, and sheet protection."""
+    findings = []
+    global_missing = has_missing_cached_values(wb_formulas, wb_values)
+    for sheet_name in wb_formulas.sheetnames:
+        ws_form = wb_formulas[sheet_name]
+        ws_val = wb_values[sheet_name]
+        if is_dept_tab(sheet_name) or sheet_name == CONSOLIDATED:
+            layout = find_total_layout(ws_form)
+            values_ok = not (
+                global_missing or tab_values_missing(ws_form, ws_val, layout["last_row"])
+            )
+            findings.extend(check_total_rows(ws_form, ws_val, sheet_name, layout, values_ok))
+            # Department tabs also carry side tables below the last NET row.
+            if is_dept_tab(sheet_name) and layout["last_row"] is not None:
+                findings.extend(
+                    check_side_tables(
+                        ws_form, ws_val, sheet_name, layout["last_row"] + 1, not global_missing
+                    )
+                )
+            findings.extend(check_protection(ws_form, sheet_name, layout))
+        elif sheet_name in DRIVER_TAB_SET:
+            findings.extend(
+                check_side_tables(ws_form, ws_val, sheet_name, 1, not global_missing)
+            )
+    return findings
+
+
+# (3.6): Rule 6 - Required annual budget lines on Consolidated.
 def check_required_lines(wb_formulas, wb_values) -> list[dict]:
     """Verify every required expense line exists on Consolidated with non-zero budget."""
     if CONSOLIDATED not in wb_values.sheetnames:
@@ -1758,6 +2255,7 @@ def run_checks(path) -> list[dict]:
         findings.extend(check_rolled_forward(wb_formulas, wb_values))
         findings.extend(check_hard_coded(wb_formulas, wb_values))
         findings.extend(check_consistency(wb_formulas, wb_values))
+        findings.extend(check_totals(wb_formulas, wb_values))
         findings.extend(check_required_lines(wb_formulas, wb_values))
         findings.sort(key=lambda item: finding_sort_key(item, sheet_order))
         return findings
@@ -1821,6 +2319,15 @@ def section_explainer(check_name: str, driver_tabs: list[str]) -> str:
             "account codes appear in the Chart of Accounts, whether text dashes sit in "
             "numeric cells, and whether the workbook links to other workbooks. Fix "
             "high-severity mismatches before finalizing the budget."
+        )
+    if check_name == "totals":
+        return (
+            "This section checks the TOTAL and NET rows on each department tab and on "
+            "Consolidated: each total should add exactly the lines above it, and each net "
+            "row should combine the right totals, as formulas rather than typed numbers. "
+            "It also checks the sums in the tables below the nets and on the supporting "
+            "tabs, and that department tabs and Consolidated are protected with their "
+            "formulas locked."
         )
     return (
         "This section verifies that mandatory annual organizational expenses (such as "
