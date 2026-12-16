@@ -19,12 +19,16 @@ fee calculator is at the [bottom of the page](#calculator).
 Upon receipt of student group fees from UBC:
 
 1. **Record fees** — *General Manager*
+   - Check the [transfer tracker](https://ubcgss.sharepoint.com/:x:/s/HouseFinanceCommittee/cQoZu3Cy9pClQKDrqh9Kem__EgUDeg-yaNHutUF29OgjSAADLw).
+     If the society's annual fee isn't paid for the fiscal year of UBC's payment
+     date, tick the annual fee box in the calculator.
    - Calculate the administration fee with the [calculator](#calculator) and
      download the PDF fee calculation.
    - Add an expense in Zoho Expense with two attachments: (1) the PDF
      remittance record from UBC and (2) the PDF fee calculation.
    - Record the **net transfer value** under
      `2230 - Student Group Fees Payable`.
+   - Add the transfer to the tracker.
 2. **Transfer fees** — *Financial Officer*
    - Review the Zoho Expense entry.
    - **Transfers over $1,000:** initiate the payment directly.
@@ -59,9 +63,6 @@ journal entries 1 and 2; the net payout (3) posts from Zoho Expense:
 
 Once all three are posted, the organization's `2230` balance for the
 batch is $0.
-
-If an organization draws down its balance across multiple batches in the same
-fiscal year, only check the $40 annual fee on the first batch.
 
 ---
 
